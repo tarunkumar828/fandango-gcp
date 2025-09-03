@@ -1,0 +1,32 @@
+# k8s/job-1-fetch-urls.yaml  (replace your current one)
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: fetch-urls
+  namespace: fandango
+spec:
+  completions: 30
+  parallelism: 10
+  completionMode: Indexed
+  backoffLimit: 2
+  template:
+    spec:
+      serviceAccountName: fandango-sa
+      restartPolicy: Never
+      containers:
+      - name: worker
+        image: us-west4-docker.pkg.dev/get-started-470020/fandango-scraper-repo/fandango-fetch:0.0.9
+        command: ["python","-m","src.fetch_urls_batch"]   # <— use command
+        env:
+          - name: BUCKET
+            value: "fandango-results-bucket"
+          - name: CITIES_BLOB
+            value: "inputs/cities.csv"
+          - name: CITIES_PER_JOB
+            value: "5"
+          - name: URLS_PREFIX
+            value: "urls"
+          - name: JOB_INDEX
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.annotations['batch.kubernetes.io/job-completion-index']

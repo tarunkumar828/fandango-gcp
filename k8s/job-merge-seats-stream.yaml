@@ -1,0 +1,31 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: merge-seats-stream
+  namespace: fandango
+spec:
+  template:
+    spec:
+      serviceAccountName: fandango-sa
+      restartPolicy: Never
+      containers:
+      - name: merger
+        image: us-west4-docker.pkg.dev/get-started-470020/fandango-scraper-repo/fandango-fetch:1.0.0
+        imagePullPolicy: IfNotPresent
+        command: ["python","-m","src.merge_seat_stream"]
+        env:
+          - name: BUCKET
+            value: "fandango-results-bucket"
+          - name: SEATS_PREFIX
+            value: "seats_stream"
+          - name: TARGET_DATE
+            value: "2025-09-24"
+          - name: MERGED_SEATS_BLOB
+            value: "seats/2025-09-24/all_seats.csv"
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "600Mi"
+          limits:
+            cpu: "1000m"
+            memory: "1Gi"

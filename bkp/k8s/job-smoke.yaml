@@ -1,0 +1,18 @@
+# k8s/job-smoke.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: smoke
+  namespace: fandango
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      serviceAccountName: fandango-sa
+      restartPolicy: Never
+      containers:
+      - name: t
+        image: us-west4-docker.pkg.dev/get-started-470020/fandango-scraper-repo/fandango:0.2.3
+        command: ["python", "-c"]
+        args:
+          - "from google.cloud import storage;c=storage.Client();b=c.bucket('fandango-results-bucket').blob('healthcheck.txt');b.upload_from_string('ok');print('gcs ok')"

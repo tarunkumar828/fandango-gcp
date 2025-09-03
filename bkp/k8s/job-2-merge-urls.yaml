@@ -1,0 +1,23 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: merge-urls
+  namespace: fandango
+spec:
+  template:
+    spec:
+      serviceAccountName: fandango-sa
+      restartPolicy: Never
+      containers:
+      - name: merger
+        image: us-west4-docker.pkg.dev/get-started-470020/fandango-scraper-repo/fandango-fetch:0.0.8
+        args: ["python", "-m", "src.merge_urls"]
+        env:
+          - name: BUCKET
+            value: "fandango-results-bucket"
+          - name: URLS_PREFIX
+            value: "urls"
+          - name: MERGED_URLS_BLOB
+            value: "urls/all_urls.csv"
+          - name: CITY_COLLISION_MODE
+            value: "first"   # or "aggregate"

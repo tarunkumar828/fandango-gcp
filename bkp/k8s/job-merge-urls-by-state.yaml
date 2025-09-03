@@ -1,0 +1,31 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: merge-urls-by-state
+  namespace: fandango
+spec:
+  template:
+    spec:
+      serviceAccountName: fandango-sa
+      restartPolicy: Never
+      containers:
+      - name: merger
+        image: us-west4-docker.pkg.dev/get-started-470020/fandango-scraper-repo/fandango-fetch:0.0.12
+        imagePullPolicy: IfNotPresent
+        command: ["python","-m","src.merge_state_urls"]
+        env:
+          - name: BUCKET
+            value: "fandango-results-bucket"
+          - name: URLS_PREFIX
+            value: "urls_by_state"
+          - name: TARGET_DATE
+            value: "2025-09-24"
+          - name: MERGED_URLS_BLOB
+            value: "urls/2025-09-24/all_urls.csv"
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "600Mi"
+          limits:
+            cpu: "1000m"
+            memory: "1Gi"

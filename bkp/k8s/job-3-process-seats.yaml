@@ -1,0 +1,32 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: process-seats
+  namespace: fandango
+spec:
+  # EDIT: set this to ceil(total_urls / 20)
+  completions: 157         # <— EXAMPLE. Replace with the right number for your run.
+  parallelism: 30
+  completionMode: Indexed
+  backoffLimit: 2
+  template:
+    spec:
+      serviceAccountName: fandango-sa
+      restartPolicy: Never
+      containers:
+      - name: seat-worker
+        image: us-west4-docker.pkg.dev/get-started-470020/fandango-scraper-repo/fandango-fetch:0.0.8
+        command: ["python","-m","src.process_seat_count_batch"]
+        env:
+          - name: BUCKET
+            value: "fandango-results-bucket"
+          - name: MERGED_URLS_BLOB
+            value: "urls/all_urls.csv"      # output from your merge-urls job
+          - name: URLS_PER_JOB
+            value: "7"
+          - name: SEATS_PREFIX
+            value: "seats"
+          - name: JOB_INDEX
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.annotations['batch.kubernetes.io/job-completion-index']

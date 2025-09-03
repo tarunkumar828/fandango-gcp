@@ -1,0 +1,35 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: fetch-urls-by-state
+  namespace: fandango
+# k8s/job-1a-fetch-urls-by-state.yaml (snippet)
+spec:
+  completions: 59
+  parallelism: 9
+  completionMode: Indexed
+  template:
+    spec:
+      serviceAccountName: fandango-sa
+      restartPolicy: Never
+      containers:
+      - name: state-worker
+        image: us-west4-docker.pkg.dev/get-started-470020/fandango-scraper-repo/fandango-fetch:1.0.4
+        imagePullPolicy: Always
+        command: ["python","-m","src.fetch_state_urls_batch"]
+        env:
+          - name: BUCKET
+            value: "fandango-results-bucket"
+          - name: URLS_PREFIX
+            value: "urls_by_state"
+          - name: TARGET_DATE
+            value: "2025-09-24"
+          - name: PUBSUB_TOPIC
+            value: "projects/get-started-470020/topics/fandango-showtimes"
+          - name: JOB_INDEX
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.annotations['batch.kubernetes.io/job-completion-index']
+        resources:
+          requests: { cpu: "500m", memory: "600Mi" }
+          limits:   { cpu: "1500m", memory: "1.5Gi" }

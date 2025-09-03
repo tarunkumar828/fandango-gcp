@@ -1,0 +1,13 @@
+# k8s/ns-and-identity.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: fandango
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: fandango-sa
+  namespace: fandango
+  annotations:
+    iam.gke.io/gcp-service-account: fandango-gsa@get-started-470020.iam.gserviceaccount.com

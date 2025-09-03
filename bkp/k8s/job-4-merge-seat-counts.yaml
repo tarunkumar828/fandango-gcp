@@ -1,0 +1,21 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: merge-seat-counts
+  namespace: fandango
+spec:
+  template:
+    spec:
+      serviceAccountName: fandango-sa
+      restartPolicy: Never
+      containers:
+      - name: merger
+        image: us-west4-docker.pkg.dev/get-started-470020/fandango-scraper-repo/fandango:0.2.1
+        args: ["python", "-m", "src.merge_seat_counts"]
+        env:
+          - name: BUCKET
+            value: "fandango-results-bucket"
+          - name: SEATS_PREFIX
+            value: "seat_count"
+          - name: MERGED_SEATS_BLOB
+            value: "seat_count/all_seat_counts.csv"
