@@ -14,7 +14,6 @@ from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.common.exceptions import TimeoutException, NoSuchElementException, StaleElementReferenceException
 from selenium.webdriver.chrome.service import Service
-from selenium.webdriver.common.desired_capabilities import DesiredCapabilities
 
 # Use your existing GCS helpers
 from src.common.gcs_io import download_blob_to_file, upload_file
@@ -27,6 +26,56 @@ MOVIE_TITLE_REGEX = re.compile(
     re.IGNORECASE,
 )
 MOVIE_ID = "241979"
+
+# --- Address parsing helpers ---
+CITY_ST_ZIP_STRICT = re.compile(
+    r'^(?P<city>.+?),\s*(?P<state>[A-Z]{2})\s+(?P<postal>\d{5}(?:-\d{4})?)$'
+)
+STATE_ZIP_FALLBACK = re.compile(
+    r'(?P<state>[A-Z]{2})\s+(?P<postal>\d{5}(?:-\d{4})?)'
+)
+
+def _norm(s: Optional[str]) -> str:
+    return (s or "").replace("\xa0", " ").strip()
+
+def _inner_text(el) -> str:
+    """Prefer innerText (preserves visual newlines); fall back to .text."""
+    if el is None:
+        return ""
+    t = el.get_attribute("innerText") or el.text or ""
+    return _norm(t)
+
+def parse_address_block(raw_text: Optional[str]):
+    """
+    Returns: (street_full, city, state, postal)
+    """
+    t = _norm(raw_text)
+    if not t:
+        return None, None, None, None
+
+    lines = [ln.strip() for ln in t.splitlines() if ln.strip()]
+    if not lines:
+        return None, None, None, None
+
+    if len(lines) >= 2:
+        street = " ".join(lines[:-1])
+        tail = lines[-1]
+    else:
+        street = lines[0]
+        tail = lines[0]
+
+    m = CITY_ST_ZIP_STRICT.search(tail)
+    if m:
+        return street, m.group("city"), m.group("state"), m.group("postal")
+
+    m2 = STATE_ZIP_FALLBACK.search(tail)
+    if m2:
+        state = m2.group("state")
+        postal = m2.group("postal")
+        city = tail[:m2.start()].rstrip(" ,") or None
+        return street, city, state, postal
+
+    return street, None, None, None
 
 
 def env(name: str, default: Optional[str] = None) -> str:
@@ -56,10 +105,10 @@ def build_driver() -> webdriver.Chrome:
     opts.binary_location = os.environ.get("CHROME_BIN", "/usr/bin/chromium")
 
     # Selenium 4 way to set pageLoadStrategy:
-    opts.page_load_strategy = "eager"            # <- was desired_capabilities
+    opts.page_load_strategy = "eager"
 
     service = Service(os.environ.get("CHROMEDRIVER", "/usr/bin/chromedriver"))
-    driver = webdriver.Chrome(service=service, options=opts)  # <- no desired_capabilities
+    driver = webdriver.Chrome(service=service, options=opts)
     driver.set_page_load_timeout(60)
     driver.set_script_timeout(60)
     driver.implicitly_wait(0)
@@ -74,7 +123,6 @@ def build_driver() -> webdriver.Chrome:
 
     print("[DEBUG] Driver launched successfully")
     return driver
-
 
 
 def smart_add_or_replace_query_param(url: str, key: str, value: str) -> str:
@@ -162,17 +210,50 @@ def yield_theaters_from_state(driver, wait: WebDriverWait, state_url: str) -> Li
 
 def extract_theater_header(driver) -> Dict[str, Optional[str]]:
     print("[DEBUG] Extracting theater header...")
-    data = {"theater_name": None, "address": None, "city": None, "state": None, "postal": None}
-    try:
-        el = driver.find_element(By.CSS_SELECTOR, "h1")
-        data["theater_name"] = el.text.strip()
-    except Exception:
-        pass
-    try:
-        el = driver.find_element(By.CSS_SELECTOR, "address")
-        data["address"] = el.text.strip()
-    except Exception:
-        pass
+    data: Dict[str, Optional[str]] = {
+        "theater_name": None, "address": None, "city": None, "state": None, "postal": None
+    }
+
+    candidates_name = [
+        "h1.theater-header__name",
+        "h1.thtr-header__name",
+        "h1[data-qa='theater-name']",
+        "h1",
+    ]
+    for sel in candidates_name:
+        try:
+            el = driver.find_element(By.CSS_SELECTOR, sel)
+            txt = _inner_text(el)
+            if txt:
+                data["theater_name"] = txt
+                break
+        except NoSuchElementException:
+            pass
+
+    candidates_addr = [
+        "[data-qa='theater-address']",
+        ".theater-header__address",
+        ".thtr-header__address",
+        "address",
+    ]
+    addr_text = None
+    for sel in candidates_addr:
+        try:
+            el = driver.find_element(By.CSS_SELECTOR, sel)
+            txt = _inner_text(el)
+            if txt:
+                addr_text = txt
+                break
+        except NoSuchElementException:
+            pass
+
+    if addr_text:
+        data["address"] = addr_text
+        street, city, state, postal = parse_address_block(addr_text)
+        data["city"] = city
+        data["state"] = state
+        data["postal"] = postal
+
     print(f"[DEBUG] Theater header parsed: {data}")
     return data
 
