@@ -4,7 +4,7 @@ import csv
 import time
 import re
 import urllib.parse as up
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Tuple, Callable
 import tempfile
 import sys
 
@@ -12,7 +12,12 @@ from selenium import webdriver
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
-from selenium.common.exceptions import TimeoutException, NoSuchElementException, StaleElementReferenceException
+from selenium.common.exceptions import (
+    TimeoutException,
+    NoSuchElementException,
+    StaleElementReferenceException,
+    WebDriverException,
+)
 from selenium.webdriver.chrome.service import Service
 
 # Use your existing GCS helpers
@@ -34,6 +39,15 @@ CITY_ST_ZIP_STRICT = re.compile(
 STATE_ZIP_FALLBACK = re.compile(
     r'(?P<state>[A-Z]{2})\s+(?P<postal>\d{5}(?:-\d{4})?)'
 )
+
+# ---- Resilience knobs ----
+PAGE_LOAD_TIMEOUT_SEC = 45          # bound page loads
+SCRIPT_TIMEOUT_SEC    = 30
+EXPLICIT_WAIT_SEC     = 20
+RECYCLE_EVERY_N_THEATERS = 40       # proactive session recycle cadence
+RETRY_NAV_ON_DRIVER_HANG = 1        # retry count when localhost/HTTPConnectionPool shows up
+SCROLLS_FOR_LAZYLOAD = 6
+
 
 def _norm(s: Optional[str]) -> str:
     return (s or "").replace("\xa0", " ").strip()
@@ -104,16 +118,19 @@ def build_driver() -> webdriver.Chrome:
     # Chromium paths from Dockerfile ENV
     opts.binary_location = os.environ.get("CHROME_BIN", "/usr/bin/chromium")
 
-    # Selenium 4 way to set pageLoadStrategy:
+    # Load only DOMContentLoaded resources by default (less hanging on trackers)
     opts.page_load_strategy = "eager"
 
     service = Service(os.environ.get("CHROMEDRIVER", "/usr/bin/chromedriver"))
     driver = webdriver.Chrome(service=service, options=opts)
-    driver.set_page_load_timeout(60)
-    driver.set_script_timeout(60)
+
+    # Bound the blocking calls. If we exceed, we'll window.stop() and/or recycle.
+    driver.set_page_load_timeout(PAGE_LOAD_TIMEOUT_SEC)
+    driver.set_script_timeout(SCRIPT_TIMEOUT_SEC)
     driver.implicitly_wait(0)
 
     try:
+        # Reduce naive bot heuristics
         driver.execute_cdp_cmd(
             "Page.addScriptToEvaluateOnNewDocument",
             {"source": "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});"}
@@ -133,13 +150,17 @@ def smart_add_or_replace_query_param(url: str, key: str, value: str) -> str:
     return up.urlunparse(parsed._replace(query=new_query))
 
 
-def force_lazy_load(driver, max_scrolls=6, pause=0.5):
+def force_lazy_load(driver, max_scrolls=SCROLLS_FOR_LAZYLOAD, pause=0.5):
     print(f"[DEBUG] Triggering lazy load scrolls (max={max_scrolls})...")
     last = 0
     for i in range(max_scrolls):
         driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
         time.sleep(pause)
-        new = driver.execute_script("return document.body.scrollHeight;")
+        try:
+            new = driver.execute_script("return document.body.scrollHeight;")
+        except WebDriverException:
+            # If the page is navigating mid-scroll, just continue
+            new = last
         print(f"   [DEBUG] Scroll {i+1}/{max_scrolls}, height={new}")
         if new == last:
             break
@@ -330,6 +351,79 @@ def sanitize(name: str) -> str:
     return re.sub(r"[^a-z0-9\-]+", "-", name.lower()).strip("-")
 
 
+def _is_local_driver_hang(exc: Exception) -> bool:
+    """Detect the classic 'HTTPConnectionPool(host='localhost', port=...) Read timed out' case."""
+    msg = str(exc) or ""
+    return ("HTTPConnectionPool(" in msg and "host='localhost'" in msg) or (
+        "MaxRetryError" in msg and "localhost" in msg
+    )
+
+
+def navigate_with_recovery(
+    driver: webdriver.Chrome,
+    url: str,
+    wait: WebDriverWait,
+    build_driver_func: Callable[[], webdriver.Chrome],
+    retries: int = RETRY_NAV_ON_DRIVER_HANG
+) -> Tuple[webdriver.Chrome, bool]:
+    """
+    Try to navigate to `url`. If we hit the localhost/HTTPConnectionPool hang (driver unresponsive),
+    recycle the driver once and retry.
+    """
+    attempt = 0
+    while True:
+        attempt += 1
+        print(f"[DEBUG] GET {url} (attempt {attempt})")
+        try:
+            driver.get(url)
+            # Minimal proof-of-life check; don't require full load of trackers.
+            wait.until(EC.presence_of_element_located((By.TAG_NAME, "body")))
+            return driver, True
+        except TimeoutException as te:
+            # If the page load bounded out, try breaking the load and continue with what we have.
+            print(f"[WARN] Page load timeout on {url}: {te}. Attempting window.stop() and continuing.")
+            try:
+                driver.execute_script("window.stop();")
+                # still ensure a body exists before proceeding
+                wait.until(EC.presence_of_element_located((By.TAG_NAME, "body")))
+                return driver, True
+            except Exception as inner:
+                print(f"[WARN] window.stop() fallback failed: {inner}")
+                if attempt > retries:
+                    return driver, False
+        except WebDriverException as we:
+            # Generic webdriver error; treat like a hang if it mentions localhost.
+            if _is_local_driver_hang(we):
+                print(f"[WARN] Detected local ChromeDriver hang: {we}")
+            else:
+                print(f"[WARN] WebDriverException on GET: {we}")
+            if attempt <= retries:
+                try:
+                    driver.quit()
+                except Exception:
+                    pass
+                print("[DEBUG] Rebuilding driver after failure...")
+                driver = build_driver_func()
+                wait._timeout = EXPLICIT_WAIT_SEC  # keep wait in sync
+                wait._driver = driver
+                continue
+            return driver, False
+        except Exception as e:
+            # Any other exception: retry once if it smells like a localhost hang
+            if _is_local_driver_hang(e) and attempt <= retries:
+                try:
+                    driver.quit()
+                except Exception:
+                    pass
+                print(f"[WARN] Localhost driver timeout; rebuilding driver... ({e})")
+                driver = build_driver_func()
+                wait._timeout = EXPLICIT_WAIT_SEC
+                wait._driver = driver
+                continue
+            print(f"[WARN] Error loading page: {e}")
+            return driver, False
+
+
 def main():
     bucket = env("BUCKET")
     urls_prefix = os.environ.get("URLS_PREFIX", "urls_by_state")
@@ -345,7 +439,7 @@ def main():
         print(f"[INFO] STATES_BLOB={states_blob}")
 
     driver = build_driver()
-    wait = WebDriverWait(driver, 20)
+    wait = WebDriverWait(driver, EXPLICIT_WAIT_SEC)
 
     try:
         states = []
@@ -367,37 +461,65 @@ def main():
         state_url = states[job_index]["href"]
         print(f"[INFO] Selected state: {state_label} ({state_url})")
 
+        # Get theaters list (single navigation with bounded waits)
+        driver, ok = navigate_with_recovery(driver, state_url, wait, build_driver)
+        if not ok:
+            print(f"[ERROR] Could not load state page reliably: {state_url}")
+            return
         theaters = yield_theaters_from_state(driver, wait, state_url)
         print(f"[INFO] Found {len(theaters)} theaters in {state_label}")
 
         header = ["State","Theater Name","Address","Format","Showtime","Status",
                   "Show URL","Theater URL","Date"]
 
+        visited = 0
         with tempfile.TemporaryDirectory() as td:
             local_csv = os.path.join(td, f"{sanitize(state_label)}.csv")
             with open(local_csv, "w", newline="", encoding="utf-8") as f:
                 writer = csv.writer(f)
                 writer.writerow(header)
+
                 for t in theaters:
+                    # Proactively recycle long-lived sessions
+                    if visited and visited % RECYCLE_EVERY_N_THEATERS == 0:
+                        print(f"[DEBUG] Recycling driver proactively after {visited} theaters")
+                        try:
+                            driver.quit()
+                        except Exception:
+                            pass
+                        driver = build_driver()
+                        wait = WebDriverWait(driver, EXPLICIT_WAIT_SEC)
+
                     base_theater_url = t["href"]
                     dated_url = smart_add_or_replace_query_param(base_theater_url, "date", target_date)
-                    print(f"[DEBUG] Visiting theater {t['name_guess']} URL={dated_url}")
-                    try:
-                        driver.get(dated_url)
-                        wait.until(EC.presence_of_element_located((By.TAG_NAME, "body")))
-                    except Exception as e:
-                        print(f"[WARN] Error loading theater page: {e}")
+                    print(f"[DEBUG] Visiting theater ({state_label}) {t['name_guess']} URL={dated_url}")
+
+                    driver, ok = navigate_with_recovery(driver, dated_url, wait, build_driver)
+                    if not ok:
+                        print(f"[WARN] Error loading theater page (after recovery attempts): {dated_url}")
                         continue
+
+                    # Lightweight lazy-load trigger in case showtimes are below-the-fold
+                    try:
+                        force_lazy_load(driver)
+                    except WebDriverException as e:
+                        print(f"[WARN] Lazy load scroll failed: {e}")
+
                     header_meta = extract_theater_header(driver)
                     rows = extract_movie_rows(driver, wait, state_label, header_meta, target_date)
                     for r in rows:
                         writer.writerow(r)
+
+                    visited += 1
                     time.sleep(0.2)
 
             dest_blob = f"{urls_prefix}/{target_date}/{job_index:02d}-{sanitize(state_label)}.csv"
             print(f"[DEBUG] Uploading results to gs://{bucket}/{dest_blob}")
-            upload_file(bucket, dest_blob, local_csv)
-            print(f"✅ Uploaded gs://{bucket}/{dest_blob}")
+            try:
+                upload_file(bucket, dest_blob, local_csv)
+                print(f"✅ Uploaded gs://{bucket}/{dest_blob}")
+            except Exception as e:
+                print(f"[ERROR] Upload failed: {e}")
 
     finally:
         try:
